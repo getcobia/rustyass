@@ -2,12 +2,12 @@
 //! Fonts: faces from memory or a directory, chosen for a family, weight and slant the way VSFilter
 //! (through GDI) chooses them, and their glyphs at the size libass scales outlines from.
 
-use std::collections::HashMap;
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{fs, io};
 
+use rustc_hash::FxHashMap;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::{FileRef, FontRef, TableProvider};
@@ -46,10 +46,12 @@ pub(crate) struct Face {
     /// Ascender and descender as GDI has them, in font units; the descender positive.
     pub asc: f64,
     pub desc: f64,
+    pub upem: f64,
+    pub scale: f64,
     underline: Option<(f64, f64)>,
     strikeout: Option<(f64, f64)>,
     typo_desc: f64,
-    chars: Mutex<HashMap<u32, u32>>,
+    chars: Mutex<FxHashMap<u32, u32>>,
 }
 
 /// A glyph's outline at [`OUTLINE_SIZE`], in pixels with y down, and its metrics.
@@ -249,6 +251,8 @@ impl Face {
         };
 
         let (asc, desc) = metrics(&font);
+        let upem = head.units_per_em() as f64;
+        let scale = OUTLINE_SIZE / (asc + desc);
 
         let underline = font
             .post()
@@ -279,10 +283,12 @@ impl Face {
             postscript,
             asc,
             desc,
+            upem,
+            scale,
             underline,
             strikeout,
             typo_desc,
-            chars: Mutex::new(HashMap::new()),
+            chars: Mutex::new(FxHashMap::default()),
         })
     }
 
@@ -329,18 +335,18 @@ impl Face {
 
     /// Pixels at [`OUTLINE_SIZE`] per font unit: the size is the height from descender to
     /// ascender, as VSFilter sizes fonts.
+    #[inline(always)]
     pub fn scale(&self) -> f64 {
-        OUTLINE_SIZE / (self.asc + self.desc)
+        self.scale
     }
 
+    #[inline(always)]
     pub fn upem(&self) -> f64 {
-        self.font().head().map(|h| h.units_per_em()).unwrap_or(1000) as f64
+        self.upem
     }
 
     /// A glyph's advance at [`OUTLINE_SIZE`], rounded to a pixel as FreeType rounds hinted ones.
-    pub fn advance(&self, gid: u32, vertical: bool) -> f64 {
-        let font = self.font();
-
+    fn advance_with(&self, font: &FontRef<'_>, gid: u32, vertical: bool) -> f64 {
         let units = if vertical {
             font.vmtx()
                 .ok()
@@ -364,7 +370,7 @@ impl Face {
         glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen).ok()?;
         let k = self.scale();
         let vertical = deco & DECO_ROTATE != 0;
-        let advance = self.advance(gid, vertical);
+        let advance = self.advance_with(&font, gid, vertical);
 
         // Font units, y up.
         let mut contours = pen.contours;
@@ -656,12 +662,25 @@ const MAX_FACES: usize = 10;
 #[derive(Default)]
 pub(crate) struct FontCache {
     fonts: Vec<Font>,
-    index: HashMap<FontDesc, usize>,
+    index: FxHashMap<FontDesc, usize>,
+    cmap: FxHashMap<(u64, u32), u32>,
 }
 
 impl FontCache {
     /// The font for a request, None when no face at all fits it.
     pub fn get(&mut self, fonts: &Fonts, family: &str, weight: u32, italic: u32, vertical: bool) -> Option<usize> {
+        if self.fonts.len() <= 16 {
+            for (i, f) in self.fonts.iter().enumerate() {
+                if f.desc.weight == weight
+                    && f.desc.italic == italic
+                    && f.desc.vertical == vertical
+                    && f.desc.family == family
+                {
+                    return (!f.faces.is_empty()).then_some(i);
+                }
+            }
+        }
+
         let desc = FontDesc { family: family.to_string(), weight, italic, vertical };
 
         let i = match self.index.get(&desc) {
@@ -690,9 +709,9 @@ impl FontCache {
         let f = &mut self.fonts[font];
 
         for (i, face) in f.faces.iter().enumerate() {
-            match face.glyph(symbol) {
-                0 => continue,
-                g => return (i, g),
+            let g = *self.cmap.entry((face.uid, symbol)).or_insert_with(|| face.glyph(symbol));
+            if g != 0 {
+                return (i, g);
             }
         }
 
@@ -704,7 +723,7 @@ impl FontCache {
             Some(face) => match f.faces.iter().position(|x| x.uid == face.uid) {
                 Some(i) => (i, 0),
                 None => {
-                    let g = face.glyph(symbol);
+                    let g = *self.cmap.entry((face.uid, symbol)).or_insert_with(|| face.glyph(symbol));
                     f.faces.push(face);
                     (f.faces.len() - 1, g)
                 },
@@ -716,5 +735,6 @@ impl FontCache {
     pub fn clear(&mut self) {
         self.fonts.clear();
         self.index.clear();
+        self.cmap.clear();
     }
 }

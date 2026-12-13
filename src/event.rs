@@ -122,6 +122,47 @@ pub(crate) struct Part {
     pub shift: Pt,
 }
 
+/// A glyph's parts: the first inline so single-glyph clusters don't allocate.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Parts {
+    first: Part,
+    rest: Vec<Part>,
+}
+
+impl Parts {
+    pub fn single() -> Parts {
+        Parts { first: Part::default(), rest: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub fn push(&mut self, part: Part) {
+        self.rest.push(part);
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Part> {
+        std::iter::once(&mut self.first).chain(self.rest.iter_mut())
+    }
+}
+
+impl std::ops::Index<usize> for Parts {
+    type Output = Part;
+
+    #[inline(always)]
+    fn index(&self, i: usize) -> &Part {
+        if i == 0 { &self.first } else { &self.rest[i - 1] }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Parts {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut Part {
+        if i == 0 { &mut self.first } else { &mut self.rest[i - 1] }
+    }
+}
+
 /// A character, with the style it's drawn in.
 #[derive(Clone, Debug)]
 pub(crate) struct Glyph {
@@ -165,7 +206,7 @@ pub(crate) struct Glyph {
     pub fade: i32,
     pub shape_run: usize,
     pub cluster_advance: Pt,
-    pub parts: Vec<Part>,
+    pub parts: Parts,
 }
 
 impl Glyph {
@@ -495,7 +536,7 @@ impl Layout<'_> {
                 fade: s.fade,
                 shape_run: 0,
                 cluster_advance: pt(0.0, 0.0),
-                parts: vec![Part::default()],
+                parts: Parts::single(),
             };
 
             if g.drawing.is_none() {
@@ -687,7 +728,7 @@ impl Layout<'_> {
                     context: (lead, trail),
                 };
 
-                for s in r.shaper.shape(&face, &run) {
+                for &s in r.shaper.shape(&face, &run) {
                     let idx = start + s.cluster;
                     let g = &mut self.glyphs[idx];
                     let (sx, sy) = (g.scale_x, g.scale_y);
@@ -750,7 +791,7 @@ impl Layout<'_> {
         for g in &mut self.glyphs {
             let mut cluster_pen = pen;
 
-            for part in &mut g.parts {
+            for part in g.parts.iter_mut() {
                 part.pos = cluster_pen;
                 cluster_pen = cluster_pen + part.advance;
             }
@@ -1037,7 +1078,7 @@ impl Layout<'_> {
             }
 
             if i < n {
-                for part in &mut self.glyphs[i].parts {
+                for part in self.glyphs[i].parts.iter_mut() {
                     part.pos = part.pos + pt(shift_x, shift_y);
                 }
             }
@@ -1138,25 +1179,28 @@ impl Layout<'_> {
     /// Visual order: each line (and run, unless the text is laid out whole) reordered for bidi.
     fn reorder(&mut self) {
         let n = self.glyphs.len();
-        let text: Vec<u32> = self.glyphs.iter().map(|g| g.symbol).collect();
         let mut cmap: Vec<usize> = (0..n).collect();
-        let mut last = 0;
 
-        for i in 0..n {
-            let brk = i == n - 1
-                || self.glyphs[i + 1].linebreak != 0
-                || shape::is_paragraph_separator(text[i])
-                || (!self.whole_text && (self.glyphs[i + 1].starts_new_run || self.glyphs[i].hspacing != 0.0));
+        if self.levels.iter().any(|&l| l != 0) || self.base_levels.iter().any(|&b| b != 0) {
+            let text: Vec<u32> = self.glyphs.iter().map(|g| g.symbol).collect();
+            let mut last = 0;
 
-            if brk {
-                let mut order = vec![0; i + 1 - last];
-                shape::reorder(&text[last..=i], &self.levels[last..=i], self.base_levels[last], &mut order);
+            for i in 0..n {
+                let brk = i == n - 1
+                    || self.glyphs[i + 1].linebreak != 0
+                    || shape::is_paragraph_separator(text[i])
+                    || (!self.whole_text && (self.glyphs[i + 1].starts_new_run || self.glyphs[i].hspacing != 0.0));
 
-                for (k, o) in order.into_iter().enumerate() {
-                    cmap[last + k] = last + o;
+                if brk {
+                    let mut order = vec![0; i + 1 - last];
+                    shape::reorder(&text[last..=i], &self.levels[last..=i], self.base_levels[last], &mut order);
+
+                    for (k, o) in order.into_iter().enumerate() {
+                        cmap[last + k] = last + o;
+                    }
+
+                    last = i + 1;
                 }
-
-                last = i + 1;
             }
         }
 
@@ -1179,7 +1223,7 @@ impl Layout<'_> {
             let mut cluster_pen = pen;
             pen = pen + g.cluster_advance;
 
-            for part in &mut g.parts {
+            for part in g.parts.iter_mut() {
                 part.pos = part.offset + cluster_pen;
                 cluster_pen = cluster_pen + part.advance;
             }
@@ -1208,7 +1252,7 @@ impl Layout<'_> {
                 continue;
             }
 
-            for part in &mut g.parts {
+            for part in g.parts.iter_mut() {
                 part.pos.y += shear;
             }
 
@@ -1260,7 +1304,7 @@ impl Layout<'_> {
                 };
 
                 for g in &mut self.glyphs[(last_break + 1) as usize..i] {
-                    for part in &mut g.parts {
+                    for part in g.parts.iter_mut() {
                         part.pos.x += shift;
                     }
                 }
@@ -1307,7 +1351,7 @@ impl Layout<'_> {
         for g in &mut self.glyphs {
             let shadow = pt(g.shadow.x * bs.0 / f.par, g.shadow.y * bs.1);
 
-            for part in &mut g.parts {
+            for part in g.parts.iter_mut() {
                 part.shift = part.pos + (device - center) + shadow;
             }
         }
@@ -1321,6 +1365,7 @@ impl Layout<'_> {
         let mut combined: Vec<Combined> = Vec::new();
         let mut new_run = true;
         let mut residual = pt(0.0, 0.0);
+        let mut view = [0i32; 4];
         let bs = self.s.border_scale;
         let blur_scale = self.s.blur_scale;
 
@@ -1384,8 +1429,11 @@ impl Layout<'_> {
                         (0, 0)
                     };
 
+                    let filter = Filter { flags, be: g.be, blur_x, blur_y, shadow };
+                    view = glyphs::view(f, &filter);
+
                     combined.push(Combined {
-                        filter: Filter { flags, be: g.be, blur_x, blur_y, shadow },
+                        filter,
                         c: g.c,
                         effect: g.effect,
                         karaoke: g.karaoke,
@@ -1405,7 +1453,6 @@ impl Layout<'_> {
                 let part = &mut g.parts[k];
                 part.pos = pt(device.x + part.pos.x * f.par, device.y + part.pos.y);
                 let first = cur.refs.is_empty();
-                let view = glyphs::view(f, &cur.filter);
 
                 if let Some(b) =
                     glyphs::bitmaps(f, &self.s, r, g, k, flags, first, &mut residual, &mut cur.leftmost_x, view)

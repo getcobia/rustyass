@@ -184,7 +184,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustyass"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "harfrust",
  "rustc-hash",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "rustyass-compare"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libass-src",
  "pkg-config",

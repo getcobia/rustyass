@@ -1,7 +1,7 @@
 # rustyass
 
 An ASS/SSA subtitle renderer in pure Rust, drawing what libass and VSFilter draw. It was written
-for [tinystream](https://github.com/tinystream-dev/tinystream), where it renders subtitles for
+for [Cobia](https://github.com/getcobia/cobia), where it renders subtitles for
 burn-in, the web player (in WebAssembly) and the Android app.
 
 ## Nightly

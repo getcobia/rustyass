@@ -86,6 +86,7 @@ pub(crate) struct Polys {
     len: usize,
     /// Where [`Path::flatten_d6`] works.
     d6: Vec<[i64; 2]>,
+    pts: Vec<[i64; 2]>,
 }
 
 impl Polys {
@@ -177,35 +178,54 @@ impl Path {
         a
     }
 
-    /// Lines approximating the outline, its points moved by `map`, as closed polylines.
-    /// Flattens as libass's rasterizer does, on points in 64ths of a pixel: curves are halved
-    /// until their control points are within `error` 64ths of the chord.
-    pub fn flatten_d6(&self, map: impl Fn(Pt) -> Pt, error: i64, out: &mut Polys) {
-        let d6 = |p: Pt| {
-            let p = map(p);
-            [(p.x * 64.0).round() as i64, (p.y * 64.0).round() as i64]
-        };
-        let mut poly = std::mem::take(&mut out.d6);
+    /// Lines approximating the outline, its points moved by `map_d6` into 64ths of a pixel, as
+    /// closed polylines. Flattens as libass's rasterizer does: curves are halved until their
+    /// control points are within `error` 64ths of the chord.
+    pub fn flatten_d6(&self, map_d6: impl Fn(Pt) -> [i64; 2], error: i64, out: &mut Polys) {
+        let mut pts = std::mem::take(&mut out.pts);
+        pts.clear();
+        pts.reserve(self.points.len());
+        for &p in &self.points {
+            pts.push(map_d6(p));
+        }
 
-        for contour in self.contours() {
+        let mut poly = std::mem::take(&mut out.d6);
+        let segments = &self.segments;
+        let mut point = 0usize;
+        let mut seg_idx = 0usize;
+
+        while seg_idx < segments.len() {
+            let first = point;
             poly.clear();
 
-            for seg in contour {
+            while seg_idx < segments.len() {
+                let (seg, end) = segments[seg_idx];
+                let p = point;
+                point += seg.order();
+                seg_idx += 1;
+                let next = if end || seg_idx == segments.len() { first } else { point };
+                let at = |i: usize| pts.get(i).copied().unwrap_or([0, 0]);
+
                 match seg {
-                    Segment::Line(a, _) => poly.push(d6(a)),
-                    Segment::Quad(a, b, c) => quad_d6(&mut poly, [d6(a), d6(b), d6(c)], error),
-                    Segment::Cubic(a, b, c, d) => cubic_d6(&mut poly, [d6(a), d6(b), d6(c), d6(d)], error),
+                    Seg::Line => poly.push(at(p)),
+                    Seg::Quad => quad_d6(&mut poly, [at(p), at(p + 1), at(next)], error),
+                    Seg::Cubic => cubic_d6(&mut poly, [at(p), at(p + 1), at(p + 2), at(next)], error),
+                }
+
+                if end {
+                    break;
                 }
             }
 
             poly.dedup();
 
             if poly.len() >= 2 {
-                out.push().extend(poly.iter().map(|&[x, y]| pt(x as f64 / 64.0, y as f64 / 64.0)));
+                out.push().extend(poly.iter().map(|&[x, y]| pt(x as f64 * (1.0 / 64.0), y as f64 * (1.0 / 64.0))));
             }
         }
 
         out.d6 = poly;
+        out.pts = pts;
     }
 
     /// Lines approximating the outline, its points moved by `map`, to within `tolerance`, as

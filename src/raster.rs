@@ -15,31 +15,50 @@ const BLOCK: usize = 32;
 /// Masks with this many pixels or more keep track of which blocks edges touched.
 const TRACKED: usize = 1 << 16;
 
+/// Reusable working memory for [`fill_groups`].
+#[derive(Default)]
+pub(crate) struct Scratch {
+    acc: Vec<f32>,
+    touched: Vec<u64>,
+}
+
 /// Where edges add their areas: a cell per pixel, and two rows more (edges below the mask land in
 /// the first), then a row for the windings summed so far.
-struct Cells {
-    acc: Vec<f32>,
+struct Cells<'a> {
+    acc: &'a mut [f32],
     w: usize,
     h: usize,
     stride: usize,
     /// For large masks, a bit per row and [`BLOCK`] columns that edges touched; the rest of a row
     /// comes out as the row above did, so it's neither read nor summed. Empty for small masks.
-    touched: Vec<u64>,
+    touched: &'a mut [u64],
     words: usize,
 }
 
-impl Cells {
-    fn new(w: usize, h: usize, tracked: bool) -> Cells {
+impl<'a> Cells<'a> {
+    fn new(scratch: &'a mut Scratch, w: usize, h: usize, tracked: bool) -> Cells<'a> {
         let stride = stride_for(w as i32);
         let words = (stride / BLOCK).div_ceil(64);
-        Cells {
-            acc: vec![0f32; stride * (h + 3)],
-            w,
-            h,
-            stride,
-            touched: if tracked { vec![0; words * (h + 2)] } else { Vec::new() },
-            words,
+        let acc_len = stride * (h + 3);
+        if scratch.acc.len() < acc_len {
+            scratch.acc.resize(acc_len, 0.0);
         }
+        let acc = &mut scratch.acc[..acc_len];
+        acc.fill(0.0);
+
+        let touched = if tracked {
+            let tlen = words * (h + 2);
+            if scratch.touched.len() < tlen {
+                scratch.touched.resize(tlen, 0);
+            }
+            let t = &mut scratch.touched[..tlen];
+            t.fill(0);
+            t
+        } else {
+            &mut []
+        };
+
+        Cells { acc, w, h, stride, touched, words }
     }
 
     fn clear(&mut self) {
@@ -55,28 +74,17 @@ impl Cells {
 
         if TRACKED {
             let b = x / BLOCK;
-            self.touched[row * self.words + b / 64] |= 1 << (b % 64);
+            // SAFETY: row <= h + 1 and b / 64 < words.
+            unsafe { *self.touched.get_unchecked_mut(row * self.words + b / 64) |= 1 << (b % 64) };
         }
     }
 
-    /// Adds the closed polylines' edges, `local` taking their points to the mask's.
-    fn draw(&mut self, polys: &[Vec<Pt>], local: impl Fn(Pt) -> Pt) {
+    /// Adds the closed polylines' edges, shifting by `(-ox, -oy)`.
+    fn draw(&mut self, polys: &[Vec<Pt>], ox: f64, oy: f64) {
         if self.touched.is_empty() {
-            self.lines::<false>(polys, local);
+            draw_untracked(self.acc, self.w, self.h, self.stride, polys, ox, oy);
         } else {
-            self.lines::<true>(polys, local);
-        }
-    }
-
-    fn lines<const TRACKED: bool>(&mut self, polys: &[Vec<Pt>], local: impl Fn(Pt) -> Pt) {
-        for poly in polys {
-            let (Some(&first), Some(&last)) = (poly.first(), poly.last()) else { continue };
-
-            for pair in poly.windows(2) {
-                line::<TRACKED>(self, local(pair[0]), local(pair[1]));
-            }
-
-            line::<TRACKED>(self, local(last), local(first));
+            draw_tracked(self.acc, self.touched, self.w, self.h, self.stride, self.words, polys, ox, oy);
         }
     }
 
@@ -88,8 +96,16 @@ impl Cells {
         if self.touched.is_empty() {
             integrate(acc, run, out, stride, h);
         } else {
-            integrate_touched(acc, run, out, stride, h, &self.touched, self.words);
+            integrate_touched(acc, run, out, stride, h, self.touched, self.words);
         }
+    }
+
+    /// Merges the coverage into a mask's rows by taking the maximum.
+    fn integrate_max(&mut self, out: &mut [u8]) {
+        let (stride, h) = (self.stride, self.h);
+        let (acc, run) = self.acc.split_at_mut(stride * (h + 2));
+        debug_assert!(self.touched.is_empty());
+        integrate_max(acc, run, out, stride, h);
     }
 }
 
@@ -103,25 +119,99 @@ fn fill(polys: &[Vec<Pt>], left: i32, top: i32, w: i32, h: i32) -> Bitmap {
 #[cfg(test)]
 fn fill_with(polys: &[Vec<Pt>], left: i32, top: i32, w: i32, h: i32, tracked: bool) -> Bitmap {
     let mut bm = Bitmap::new(left, top, w, h);
-    let mut cells = Cells::new(w as usize, h as usize, tracked);
-    cells.draw(polys, |p| p);
+    let mut scratch = Scratch::default();
+    let mut cells = Cells::new(&mut scratch, w as usize, h as usize, tracked);
+    cells.draw(polys, 0.0, 0.0);
     cells.integrate(&mut bm.data);
     bm
 }
 
+#[inline(always)]
+fn fast_ceil_f32(v: f32) -> usize {
+    let i = v as usize;
+    i + (v > i as f32) as usize
+}
+
+#[inline(always)]
+fn span_col<const TRACKED: bool>(cells: &mut Cells, cx: usize, d: f32, ya: f32, yb: f32) {
+    let y0i = ya as usize;
+    let y0f = y0i as f32;
+    let y1i = fast_ceil_f32(yb);
+
+    if y1i <= y0i + 1 {
+        let ymf = 0.5 * (ya + yb) - y0f;
+        let d1 = d * ymf;
+        if !TRACKED {
+            let idx = y0i * cells.stride + cx;
+            debug_assert!(y0i + 1 <= cells.h + 1 && cx < cells.w);
+            // SAFETY: y0i + 1 <= h + 1 and cx < w, inside `acc`.
+            unsafe {
+                *cells.acc.get_unchecked_mut(idx) += d - d1;
+                *cells.acc.get_unchecked_mut(idx + cells.stride) += d1;
+            }
+        } else {
+            cells.add::<true>(y0i, cx, d - d1);
+            cells.add::<true>(y0i + 1, cx, d1);
+        }
+    } else {
+        let y1c = y1i as f32;
+        let s = 1.0 / (yb - ya);
+        let yf0 = ya - y0f;
+        let one_m_yf0 = 1.0 - yf0;
+        let a0 = 0.5 * s * one_m_yf0 * one_m_yf0;
+        let yf1 = yb - y1c + 1.0;
+        let am = 0.5 * s * yf1 * yf1;
+        cells.add::<TRACKED>(y0i, cx, d * a0);
+
+        if y1i == y0i + 2 {
+            cells.add::<TRACKED>(y0i + 1, cx, d * (1.0 - a0 - am));
+        } else {
+            let a1 = s * (1.5 - yf0);
+            cells.add::<TRACKED>(y0i + 1, cx, d * (a1 - a0));
+            let ds = d * s;
+
+            if !TRACKED {
+                let stride = cells.stride;
+                let mut idx = (y0i + 2) * stride + cx;
+                for _ in y0i + 2..y1i - 1 {
+                    // SAFETY: row < y1i <= h + 1 and cx < w.
+                    unsafe { *cells.acc.get_unchecked_mut(idx) += ds };
+                    idx += stride;
+                }
+            } else {
+                for row in y0i + 2..y1i - 1 {
+                    cells.add::<true>(row, cx, ds);
+                }
+            }
+
+            let a2 = a1 + (y1i - y0i - 3) as f32 * s;
+            cells.add::<TRACKED>(y1i - 1, cx, d * (1.0 - a2 - am));
+        }
+
+        cells.add::<TRACKED>(y1i, cx, d * am);
+    }
+}
+
 /// Adds an edge's area into the cells of the columns it crosses; parts above or below the mask
 /// count as running along its top or bottom.
+#[inline(always)]
 fn line<const TRACKED: bool>(cells: &mut Cells, p0: Pt, p1: Pt) {
     let h = cells.h;
 
-    if p0.x == p1.x || !(p0.x.is_finite() && p1.x.is_finite() && p0.y.is_finite() && p1.y.is_finite()) {
+    if p0.x == p1.x {
         return;
     }
 
     let hf = h as f64;
 
     if (0.0..=hf).contains(&p0.y) && (0.0..=hf).contains(&p1.y) {
-        span::<TRACKED>(cells, p0, p1);
+        if p0.x.is_finite() && p1.x.is_finite() {
+            span::<TRACKED>(cells, p0, p1);
+        }
+        return;
+    }
+
+    if !(p0.x.is_finite() && p1.x.is_finite() && p0.y.is_finite() && p1.y.is_finite()) {
         return;
     }
 
@@ -161,65 +251,146 @@ fn span<const TRACKED: bool>(cells: &mut Cells, p0: Pt, p1: Pt) {
         return;
     }
 
-    let (dir, p0, p1) = if p0.x < p1.x { (1.0, p0, p1) } else { (-1.0, p1, p0) };
-    let x0 = p0.x.max(0.0);
-    let x1 = p1.x.min(w as f64);
+    let (dir, p0, p1) = if p0.x < p1.x { (1.0f32, p0, p1) } else { (-1.0f32, p1, p0) };
+    let wf = w as f64;
+    let x0d = p0.x.max(0.0);
+    let x1d = p1.x.min(wf);
 
-    if x0 >= x1 {
+    if !(x0d < x1d) {
         return;
     }
 
-    let dydx = (p1.y - p0.y) / (p1.x - p0.x);
-    let hf = h as f64;
-    let mut y = p0.y + (x0 - p0.x) * dydx;
+    let x0 = x0d as f32;
+    let x1 = x1d as f32;
+    let cx0 = x0 as usize;
+    let cx1 = fast_ceil_f32(x1).min(w);
 
-    for cx in x0.floor() as usize..(x1.ceil() as usize).min(w) {
-        let xa = x0.max(cx as f64);
-        let xb = x1.min(cx as f64 + 1.0);
-        let dx = xb - xa;
+    if cx0 >= cx1 {
+        return;
+    }
+
+    let hf = h as f32;
+
+    // Fast path: edge lies within a single column and isn't horizontally clipped.
+    if cx0 + 1 == cx1 && x0d == p0.x && x1d == p1.x {
+        let d = (x1 - x0) * dir;
+        let (p0y, p1y) = (p0.y as f32, p1.y as f32);
+        let (ya, yb) = if p0y < p1y { (p0y, p1y) } else { (p1y, p0y) };
+        span_col::<TRACKED>(cells, cx0, d, ya.clamp(0.0, hf), yb.clamp(0.0, hf));
+        return;
+    }
+
+    let dydx_d = (p1.y - p0.y) / (p1.x - p0.x);
+    let mut y = (p0.y + (x0d - p0.x) * dydx_d) as f32;
+    let dydx = dydx_d as f32;
+
+    if cx0 + 1 == cx1 {
+        let dx = x1 - x0;
         let ynext = y + dydx * dx;
-        let d = (dx * dir) as f32;
-
         let (ya, yb) = if y < ynext { (y, ynext) } else { (ynext, y) };
-        let (ya, yb) = (ya.clamp(0.0, hf), yb.clamp(0.0, hf));
-        let mut cell = |row: usize, v: f32| cells.add::<TRACKED>(row, cx, v);
-        let y0f = ya.floor();
-        let y0i = y0f as usize;
-        let y1c = yb.ceil();
-        let y1i = y1c as usize;
+        span_col::<TRACKED>(cells, cx0, dx * dir, ya.clamp(0.0, hf), yb.clamp(0.0, hf));
+        return;
+    }
 
-        if y1i <= y0i + 1 {
-            let ymf = (0.5 * (ya + yb) - y0f) as f32;
-            cell(y0i, d - d * ymf);
-            cell(y0i + 1, d * ymf);
-        } else {
-            let s = (1.0 / (yb - ya)) as f32;
-            let yf0 = (ya - y0f) as f32;
-            let a0 = 0.5 * s * (1.0 - yf0) * (1.0 - yf0);
-            let yf1 = (yb - y1c + 1.0) as f32;
-            let am = 0.5 * s * yf1 * yf1;
-            cell(y0i, d * a0);
-
-            if y1i == y0i + 2 {
-                cell(y0i + 1, d * (1.0 - a0 - am));
-            } else {
-                let a1 = s * (1.5 - yf0);
-                cell(y0i + 1, d * (a1 - a0));
-
-                for row in y0i + 2..y1i - 1 {
-                    cell(row, d * s);
-                }
-
-                let a2 = a1 + (y1i - y0i - 3) as f32 * s;
-                cell(y1i - 1, d * (1.0 - a2 - am));
-            }
-
-            cell(y1i, d * am);
-        }
-
+    // First partial column
+    {
+        let dx = (cx0 + 1) as f32 - x0;
+        let ynext = y + dydx * dx;
+        let (ya, yb) = if y < ynext { (y, ynext) } else { (ynext, y) };
+        span_col::<TRACKED>(cells, cx0, dx * dir, ya.clamp(0.0, hf), yb.clamp(0.0, hf));
         y = ynext;
     }
+
+    // Middle full columns (dx == 1.0)
+    for cx in cx0 + 1..cx1 - 1 {
+        let ynext = y + dydx;
+        let (ya, yb) = if y < ynext { (y, ynext) } else { (ynext, y) };
+        span_col::<TRACKED>(cells, cx, dir, ya.clamp(0.0, hf), yb.clamp(0.0, hf));
+        y = ynext;
+    }
+
+    // Last partial column
+    {
+        let cx = cx1 - 1;
+        let dx = x1 - cx as f32;
+        let ynext = y + dydx * dx;
+        let (ya, yb) = if y < ynext { (y, ynext) } else { (ynext, y) };
+        span_col::<TRACKED>(cells, cx, dx * dir, ya.clamp(0.0, hf), yb.clamp(0.0, hf));
+    }
 }
+
+#[inline(always)]
+fn draw_untracked_kernel<const _N: usize>(
+    acc: &mut [f32],
+    w: usize,
+    h: usize,
+    stride: usize,
+    polys: &[Vec<Pt>],
+    ox: f64,
+    oy: f64,
+) {
+    let mut cells = Cells { acc, w, h, stride, touched: &mut [], words: 0 };
+    for poly in polys {
+        let Some(&first) = poly.first() else { continue };
+        let first = crate::outline::pt(first.x - ox, first.y - oy);
+        let mut prev = first;
+
+        for &p in &poly[1..] {
+            let cur = crate::outline::pt(p.x - ox, p.y - oy);
+            line::<false>(&mut cells, prev, cur);
+            prev = cur;
+        }
+
+        line::<false>(&mut cells, prev, first);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn draw_tracked_kernel<const _N: usize>(
+    acc: &mut [f32],
+    touched: &mut [u64],
+    w: usize,
+    h: usize,
+    stride: usize,
+    words: usize,
+    polys: &[Vec<Pt>],
+    ox: f64,
+    oy: f64,
+) {
+    let mut cells = Cells { acc, w, h, stride, touched, words };
+    for poly in polys {
+        let Some(&first) = poly.first() else { continue };
+        let first = crate::outline::pt(first.x - ox, first.y - oy);
+        let mut prev = first;
+
+        for &p in &poly[1..] {
+            let cur = crate::outline::pt(p.x - ox, p.y - oy);
+            line::<true>(&mut cells, prev, cur);
+            prev = cur;
+        }
+
+        line::<true>(&mut cells, prev, first);
+    }
+}
+
+dispatch!(
+    fn draw_untracked(acc: &mut [f32], w: usize, h: usize, stride: usize, polys: &[Vec<Pt>], ox: f64, oy: f64) =
+        draw_untracked_kernel::<16, 32>
+);
+dispatch!(
+    fn draw_tracked(
+        acc: &mut [f32],
+        touched: &mut [u64],
+        w: usize,
+        h: usize,
+        stride: usize,
+        words: usize,
+        polys: &[Vec<Pt>],
+        ox: f64,
+        oy: f64,
+    ) = draw_tracked_kernel::<16, 32>
+);
 
 /// Adds `N` cells from `x` on to the windings so far, and writes their coverage.
 #[inline(always)]
@@ -280,8 +451,35 @@ fn integrate_touched_kernel<const N: usize>(
     }
 }
 
+#[inline(always)]
+fn sum_max<const N: usize>(run: &mut [f32], src: &[f32], dst: &mut [u8], x: usize) {
+    let r = Simd::<f32, N>::from_slice(&run[x..]) + Simd::from_slice(&src[x..]);
+    r.copy_to_slice(&mut run[x..x + N]);
+    let a = r.abs();
+    let v = a.simd_lt(Simd::splat(1.0)).select(a * Simd::splat(256.0), Simd::splat(255.0));
+    // SAFETY: `v` is in 0..256.
+    let cov = unsafe { v.to_int_unchecked::<i32>() }.cast::<u8>();
+    let cur = Simd::<u8, N>::from_slice(&dst[x..]);
+    cur.simd_max(cov).copy_to_slice(&mut dst[x..x + N]);
+}
+
+#[inline(always)]
+fn integrate_max_kernel<const N: usize>(acc: &[f32], run: &mut [f32], out: &mut [u8], stride: usize, h: usize) {
+    for y in 0..h {
+        let src = &acc[y * stride..][..stride];
+        let dst = &mut out[y * stride..][..stride];
+
+        for x in (0..stride).step_by(N) {
+            sum_max::<N>(run, src, dst, x);
+        }
+    }
+}
+
 dispatch!(
     fn integrate(acc: &[f32], run: &mut [f32], out: &mut [u8], stride: usize, h: usize) = integrate_kernel::<16, 32>
+);
+dispatch!(
+    fn integrate_max(acc: &[f32], run: &mut [f32], out: &mut [u8], stride: usize, h: usize) = integrate_max_kernel::<16, 32>
 );
 dispatch!(
     fn integrate_touched(
@@ -324,7 +522,7 @@ fn bounds<'a>(points: impl IntoIterator<Item = &'a Pt>) -> Option<(i32, i32, i32
 /// Coverage of each group, merged by taking the larger: a border's two offset outlines are
 /// filled apart, as each is meant on its own. Only what's within `clip` (left, top, right and
 /// bottom), if given, is drawn.
-pub(crate) fn fill_groups(groups: &[&[Vec<Pt>]], clip: Option<[i32; 4]>) -> Option<Bitmap> {
+pub(crate) fn fill_groups(groups: &[&[Vec<Pt>]], clip: Option<[i32; 4]>, scratch: &mut Scratch) -> Option<Bitmap> {
     let (mut l, mut t, mut w, mut h) = bounds(groups.iter().copied().flatten().flatten())?;
     let full = [l, t, l + w, t + h];
     let mut cut = None;
@@ -343,22 +541,30 @@ pub(crate) fn fill_groups(groups: &[&[Vec<Pt>]], clip: Option<[i32; 4]>) -> Opti
             return Some(Bitmap { cut, ..Bitmap::new(l, t, 0, 0) });
         }
     }
+    let tracked = stride_for(w) * h as usize >= TRACKED;
     let mut out: Option<Bitmap> = None;
-    let mut cells = Cells::new(w as usize, h as usize, stride_for(w) * h as usize >= TRACKED);
-    let local = |p: Pt| crate::outline::pt(p.x - l as f64, p.y - t as f64);
+    let mut cells = Cells::new(scratch, w as usize, h as usize, tracked);
+    let (ox, oy) = (l as f64, t as f64);
 
     for (i, g) in groups.iter().enumerate() {
         if i > 0 {
             cells.clear();
         }
 
-        let mut bm = Bitmap::new(l, t, w, h);
-        cells.draw(g, local);
-        cells.integrate(&mut bm.data);
+        cells.draw(g, ox, oy);
 
         match &mut out {
-            Some(o) => o.max(&bm),
-            None => out = Some(bm),
+            Some(o) if !tracked => cells.integrate_max(&mut o.data),
+            Some(o) => {
+                let mut bm = Bitmap::new(l, t, w, h);
+                cells.integrate(&mut bm.data);
+                o.max(&bm);
+            },
+            None => {
+                let mut bm = Bitmap::new(l, t, w, h);
+                cells.integrate(&mut bm.data);
+                out = Some(bm);
+            },
         }
     }
 

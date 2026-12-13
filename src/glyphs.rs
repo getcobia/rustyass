@@ -2,7 +2,7 @@
 //! From outlines to masks: glyphs and drawings transformed, bordered and rasterized, then a
 //! run's masks added together, blurred and shadowed. Every step is cached.
 
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -39,9 +39,9 @@ enum OutlineKey {
 }
 
 /// What gets rasterized: an outline, or a border's two offsets.
-enum Shape {
-    Path(Arc<OutlineEntry>),
-    Lines(Arc<Stroked>),
+enum Shape<'a> {
+    Path(&'a OutlineEntry),
+    Lines(&'a Stroked),
 }
 
 struct Stroked {
@@ -84,7 +84,7 @@ pub(crate) struct BitmapRef {
     pub pos_o: (i32, i32),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(crate) struct Filter {
     pub flags: u32,
     pub be: i32,
@@ -93,30 +93,26 @@ pub(crate) struct Filter {
     pub shadow: (i32, i32),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 struct CompositeKey {
     filter: Filter,
-    refs: Vec<(Held, Held, (i32, i32), (i32, i32))>,
+    refs: Vec<(usize, usize, (i32, i32), (i32, i32))>,
 }
 
-/// A mask told apart by its address, which holding it keeps from going to another mask.
 #[derive(Clone)]
-struct Held(Option<Arc<Bitmap>>);
-
-impl PartialEq for Held {
-    fn eq(&self, other: &Held) -> bool {
-        match (&self.0, &other.0) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        }
-    }
+struct CompositeEntry {
+    composite: Arc<Composite>,
+    /// Keeps the referenced masks alive so their addresses cannot be reused while cached.
+    _held: Arc<[Arc<Bitmap>]>,
 }
 
-impl Eq for Held {}
-
-impl Hash for Held {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize).hash(state);
+#[inline(always)]
+fn round_ties_even_i64(x: f64) -> i64 {
+    const MAGIC: f64 = 6755399441055744.0; // 1.5 * 2^52
+    if x.abs() < 2251799813685248.0 {
+        ((x + MAGIC).to_bits().wrapping_sub(MAGIC.to_bits())) as i64
+    } else {
+        x.round_ties_even() as i64
     }
 }
 
@@ -193,9 +189,12 @@ pub(crate) struct Caches {
     outlines: Cache<OutlineKey, Option<Arc<OutlineEntry>>>,
     strokes: Cache<StrokeKey, Option<Arc<Stroked>>>,
     bitmaps: Cache<RasterKey, Option<Arc<Bitmap>>>,
-    composites: Cache<CompositeKey, Arc<Composite>>,
+    composites: Cache<CompositeKey, CompositeEntry>,
     /// Where masks' outlines are put on the screen.
     scratch: [Polys; 2],
+    raster_scratch: raster::Scratch,
+    blur_scratch: blur::Scratch,
+    comp_key: CompositeKey,
     next_id: u64,
     pub frame: u64,
 }
@@ -208,6 +207,9 @@ impl Caches {
             bitmaps: Cache::new(128 * MB),
             composites: Cache::new(64 * MB),
             scratch: Default::default(),
+            raster_scratch: raster::Scratch::default(),
+            blur_scratch: blur::Scratch::default(),
+            comp_key: CompositeKey::default(),
             next_id: 1,
             frame: 0,
         }
@@ -238,6 +240,8 @@ impl Caches {
         self.clear_bitmaps();
         self.outlines.clear();
         self.scratch = Default::default();
+        self.raster_scratch = raster::Scratch::default();
+        self.blur_scratch = blur::Scratch::default();
     }
 
     fn outline(
@@ -292,7 +296,7 @@ impl Caches {
     /// within `view` on screen, if given, is drawn.
     fn raster(
         &mut self,
-        shape: &Shape,
+        shape: Shape<'_>,
         m: &[[f64; 3]; 3],
         delta: Option<Pt>,
         view: Option<[i32; 4]>,
@@ -329,17 +333,29 @@ impl Caches {
 
         let bm = match shape {
             Shape::Path(o) => {
-                o.path.flatten_d6(|p| q.apply(p), RASTERIZER_PRECISION, a);
-                raster::fill_groups(&[a.lines()], clip)
+                if q.affine {
+                    o.path.flatten_d6(|p| q.apply_affine_d6(p), RASTERIZER_PRECISION, a);
+                } else {
+                    o.path.flatten_d6(|p| q.apply_persp_d6(p), RASTERIZER_PRECISION, a);
+                }
+                raster::fill_groups(&[a.lines()], clip, &mut self.raster_scratch)
             },
             Shape::Lines(s) => {
-                for (side, out) in s.sides.iter().zip([&mut *a, &mut *b]) {
-                    for line in side {
-                        out.push().extend(line.iter().map(|&p| q.apply(p)));
+                if q.affine {
+                    for (side, out) in s.sides.iter().zip([&mut *a, &mut *b]) {
+                        for line in side {
+                            out.push().extend(line.iter().map(|&p| q.apply_affine(p)));
+                        }
+                    }
+                } else {
+                    for (side, out) in s.sides.iter().zip([&mut *a, &mut *b]) {
+                        for line in side {
+                            out.push().extend(line.iter().map(|&p| q.apply_persp(p)));
+                        }
                     }
                 }
 
-                raster::fill_groups(&[a.lines(), b.lines()], clip)
+                raster::fill_groups(&[a.lines(), b.lines()], clip, &mut self.raster_scratch)
             },
         };
 
@@ -352,22 +368,39 @@ impl Caches {
 
     /// A run's masks combined, blurred and shadowed.
     pub fn composite(&mut self, filter: &Filter, refs: &[BitmapRef]) -> Arc<Composite> {
-        let key = CompositeKey {
-            filter: *filter,
-            refs: refs.iter().map(|r| (Held(r.fill.clone()), Held(r.border.clone()), r.pos, r.pos_o)).collect(),
-        };
+        self.comp_key.filter = *filter;
+        self.comp_key.refs.clear();
+        self.comp_key.refs.extend(refs.iter().map(|r| {
+            (
+                r.fill.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize),
+                r.border.as_ref().map_or(0, |b| Arc::as_ptr(b) as usize),
+                r.pos,
+                r.pos_o,
+            )
+        }));
 
         let frame = self.frame;
 
-        if let Some(v) = self.composites.get(&key, frame) {
-            return v;
+        if let Some(e) = self.composites.map.get_mut(&self.comp_key) {
+            e.used = frame;
+            return e.value.composite.clone();
         }
 
-        let v = Arc::new(composite(filter, refs));
+        let v = Arc::new(composite(filter, refs, &mut self.blur_scratch));
         let size =
             [&v.fill, &v.border, &v.shadow].iter().map(|b| b.as_ref().map(|b| b.bytes()).unwrap_or(0)).sum::<usize>()
                 + 64 * refs.len();
-        self.composites.insert(key, v.clone(), size, frame);
+        let mut held = Vec::with_capacity(refs.len() * 2);
+        for r in refs {
+            if let Some(b) = &r.fill {
+                held.push(b.clone());
+            }
+            if let Some(b) = &r.border {
+                held.push(b.clone());
+            }
+        }
+        let entry = CompositeEntry { composite: v.clone(), _held: held.into() };
+        self.composites.insert(self.comp_key.clone(), entry, size, frame);
         v
     }
 }
@@ -387,6 +420,7 @@ struct Quantized {
     z: [f64; 2],
     z_center: f64,
     offset: Pt,
+    affine: bool,
 }
 
 impl Quantized {
@@ -421,34 +455,37 @@ impl Quantized {
             return None;
         }
 
-        let qr = [center[0].round_ties_even() as i64, center[1].round_ties_even() as i64];
+        let qr = [round_ties_even_i64(center[0]), round_ties_even_i64(center[1])];
         let z0 = m[2][2] - m[2][0].abs() * d[0] - m[2][1].abs() * d[1];
         let zz = z0.max(m[2][2] / MAX_PERSP_SCALE);
+        let inv_zz = 1.0 / zz;
         let mut matrix = [0i64; 4];
 
         for i in 0..2 {
             for j in 0..2 {
-                let v = m[i][j] * d[j] * 8.0 / zz;
+                let v = m[i][j] * d[j] * 8.0 * inv_zz;
 
                 if !(v.abs() < MAX) {
                     return None;
                 }
 
-                matrix[i * 2 + j] = v.round_ties_even() as i64;
+                matrix[i * 2 + j] = round_ties_even_i64(v);
             }
         }
 
         let qmax = (matrix[0].abs() + matrix[1].abs()).max(matrix[2].abs() + matrix[3].abs());
         let mut persp = [0i64; 2];
 
-        for j in 0..2 {
-            let v = m[2][j] * d[j] * qmax as f64 / zz;
+        if m[2][0] != 0.0 || m[2][1] != 0.0 {
+            for j in 0..2 {
+                let v = m[2][j] * d[j] * qmax as f64 * inv_zz;
 
-            if !(v.abs() < MAX) {
-                return None;
+                if !(v.abs() < MAX) {
+                    return None;
+                }
+
+                persp[j] = round_ties_even_i64(v);
             }
-
-            persp[j] = v.round_ties_even() as i64;
         }
 
         let frac = ((qr[0] & 7) as u8, (qr[1] & 7) as u8);
@@ -481,17 +518,45 @@ impl Quantized {
             z,
             z_center,
             offset: pt(frac.0 as f64 / 8.0, frac.1 as f64 / 8.0),
+            affine: persp == [0, 0],
         })
     }
 
     /// Where a point of the outline lands, relative to the mask's origin, to a 64th of a pixel.
+    #[inline(always)]
     fn apply(&self, p: Pt) -> Pt {
+        if self.affine { self.apply_affine(p) } else { self.apply_persp(p) }
+    }
+
+    #[inline(always)]
+    fn apply_affine_d6(&self, p: Pt) -> [i64; 2] {
+        let qx = p.x - self.center.x;
+        let qy = p.y - self.center.y;
+        let x = self.a[0][0] * qx + self.a[0][1] * qy + self.offset.x;
+        let y = self.a[1][0] * qx + self.a[1][1] * qy + self.offset.y;
+        [round_ties_even_i64(x * 64.0), round_ties_even_i64(y * 64.0)]
+    }
+
+    #[inline(always)]
+    fn apply_affine(&self, p: Pt) -> Pt {
+        let [x, y] = self.apply_affine_d6(p);
+        pt(x as f64 * (1.0 / 64.0), y as f64 * (1.0 / 64.0))
+    }
+
+    #[inline(always)]
+    fn apply_persp_d6(&self, p: Pt) -> [i64; 2] {
         let q = p - self.center;
         let z = self.z[0] * q.x + self.z[1] * q.y + self.z_center;
         let w = 1.0 / z.max(0.1);
         let x = (self.a[0][0] * q.x + self.a[0][1] * q.y + self.offset.x * z) * w;
         let y = (self.a[1][0] * q.x + self.a[1][1] * q.y + self.offset.y * z) * w;
-        pt((x * 64.0).round_ties_even() / 64.0, (y * 64.0).round_ties_even() / 64.0)
+        [round_ties_even_i64(x * 64.0), round_ties_even_i64(y * 64.0)]
+    }
+
+    #[inline(always)]
+    fn apply_persp(&self, p: Pt) -> Pt {
+        let [x, y] = self.apply_persp_d6(p);
+        pt(x as f64 * (1.0 / 64.0), y as f64 * (1.0 / 64.0))
     }
 }
 
@@ -570,15 +635,42 @@ pub(crate) fn outlines(f: &Frame, s: &State, r: &mut Resources, g: &mut Glyph) {
 /// the three rotations around the origin, perspective, and its position.
 fn transform(f: &Frame, s: &State, g: &Glyph, k: usize) -> [[f64; 3]; 3] {
     let part = &g.parts[k];
-    let rad = std::f64::consts::PI / 180.0;
-    let (sx, cx) = (-(g.frx * rad).sin(), (g.frx * rad).cos());
-    let (sy, cy) = ((g.fry * rad).sin(), (g.fry * rad).cos());
-    let (sz, cz) = (-(g.frz * rad).sin(), (g.frz * rad).cos());
-
     let fax = g.fax * g.scale_x / g.scale_y;
     let fay = g.fay * g.scale_y / g.scale_x;
     let x1 = [1.0, fax, part.shift.x + part.asc * fax];
     let y1 = [fay, 1.0, part.shift.y];
+
+    // The camera's distance, as VSFilter has it (20000 in 1/64ths of a pixel).
+    let dist = 20000.0 / 64.0 * s.blur_scale.1;
+    let scale_x = dist * f.par;
+    let offs_x = part.pos.x - part.shift.x * f.par;
+    let offs_y = part.pos.y - part.shift.y;
+
+    if g.frx == 0.0 && g.fry == 0.0 {
+        if g.frz == 0.0 {
+            return [
+                [x1[0] * scale_x, x1[1] * scale_x, dist * offs_x + x1[2] * scale_x],
+                [y1[0] * dist, y1[1] * dist, dist * offs_y + y1[2] * dist],
+                [0.0, 0.0, dist],
+            ];
+        }
+
+        let rad = std::f64::consts::PI / 180.0;
+        let (sz, cz) = (-(g.frz * rad)).sin_cos();
+        let x2 = [x1[0] * cz - y1[0] * sz, x1[1] * cz - y1[1] * sz, x1[2] * cz - y1[2] * sz];
+        let y2 = [x1[0] * sz + y1[0] * cz, x1[1] * sz + y1[1] * cz, x1[2] * sz + y1[2] * cz];
+
+        return [
+            [x2[0] * scale_x, x2[1] * scale_x, dist * offs_x + x2[2] * scale_x],
+            [y2[0] * dist, y2[1] * dist, dist * offs_y + y2[2] * dist],
+            [0.0, 0.0, dist],
+        ];
+    }
+
+    let rad = std::f64::consts::PI / 180.0;
+    let (sx, cx) = (-(g.frx * rad)).sin_cos();
+    let (sy, cy) = (g.fry * rad).sin_cos();
+    let (sz, cz) = (-(g.frz * rad)).sin_cos();
 
     let mut x2 = [0.0; 3];
     let mut y2 = [0.0; 3];
@@ -604,13 +696,8 @@ fn transform(f: &Frame, s: &State, g: &Glyph, k: usize) -> [[f64; 3]; 3] {
         z4[i] = x2[i] * sy + z3[i] * cy;
     }
 
-    // The camera's distance, as VSFilter has it (20000 in 1/64ths of a pixel).
-    let dist = 20000.0 / 64.0 * s.blur_scale.1;
     z4[2] += dist;
 
-    let scale_x = dist * f.par;
-    let offs_x = part.pos.x - part.shift.x * f.par;
-    let offs_y = part.pos.y - part.shift.y;
     let mut m = [[0.0; 3]; 3];
 
     for i in 0..3 {
@@ -636,6 +723,19 @@ fn scaled(m: &[[f64; 3]; 3], scale: Pt, offset: Pt) -> [[f64; 3]; 3] {
 
 /// How much a transform enlarges things around a box, perspective included.
 fn magnification(m: &[[f64; 3]; 3], cbox: &Rect) -> f64 {
+    if m[2][0] == 0.0 && m[2][1] == 0.0 {
+        let zc = m[2][2];
+        if !(zc > 0.0) {
+            return 1.0;
+        }
+        let lin = if m[0][1] == 0.0 && m[1][0] == 0.0 {
+            m[0][0].abs().max(m[1][1].abs())
+        } else {
+            (m[0][0] * m[0][0] + m[1][0] * m[1][0]).sqrt().max((m[0][1] * m[0][1] + m[1][1] * m[1][1]).sqrt())
+        };
+        return (lin / zc).max(1e-6);
+    }
+
     let c = pt((cbox.x0 + cbox.x1) / 2.0, (cbox.y0 + cbox.y1) / 2.0);
     let (dx, dy) = ((cbox.x1 - cbox.x0) / 2.0 + 1.0, (cbox.y1 - cbox.y0) / 2.0 + 1.0);
     let zc = m[2][0] * c.x + m[2][1] * c.y + m[2][2];
@@ -645,8 +745,9 @@ fn magnification(m: &[[f64; 3]; 3], cbox: &Rect) -> f64 {
     }
 
     let z0 = (zc - m[2][0].abs() * dx - m[2][1].abs() * dy).max(zc / MAX_PERSP_SCALE);
-    let lin = (m[0][0].hypot(m[1][0])).max(m[0][1].hypot(m[1][1]));
-    let persp = (m[2][0].hypot(m[2][1])) * ((m[0][2] / zc).abs() + (m[1][2] / zc).abs() + dx + dy);
+    let lin = (m[0][0] * m[0][0] + m[1][0] * m[1][0]).sqrt().max((m[0][1] * m[0][1] + m[1][1] * m[1][1]).sqrt());
+    let persp =
+        (m[2][0] * m[2][0] + m[2][1] * m[2][1]).sqrt() * ((m[0][2] / zc).abs() + (m[1][2] / zc).abs() + dx + dy);
     ((lin + persp) / z0).max(1e-6)
 }
 
@@ -669,7 +770,7 @@ pub(crate) fn bitmaps(
     view: [i32; 4],
 ) -> Option<BitmapRef> {
     let part = &g.parts[k];
-    let outline = part.outline.clone()?;
+    let outline = part.outline.as_deref()?;
 
     if g.symbol == '\n' as u32 || g.symbol == 0 || g.skip {
         return None;
@@ -689,7 +790,7 @@ pub(crate) fn bitmaps(
     }
 
     // The run's first glyph sets how the rest of it rounds.
-    let fill = r.caches.raster(&Shape::Path(outline.clone()), &m2, (!first).then_some(*residual), Some(view))?;
+    let fill = r.caches.raster(Shape::Path(outline), &m2, (!first).then_some(*residual), Some(view))?;
 
     if first {
         *residual = fill.residual;
@@ -724,7 +825,7 @@ pub(crate) fn bitmaps(
         let offset = pt(-bord.x, -bord.y - part.asc);
         let m = scaled(&m1, scale, offset);
 
-        out.set_border(r.caches.raster(&Shape::Path(unit), &m, delta, Some(view)));
+        out.set_border(r.caches.raster(Shape::Path(&unit), &m, delta, Some(view)));
         return out.has_any();
     }
 
@@ -770,7 +871,7 @@ pub(crate) fn bitmaps(
     });
 
     if let Some(st) = stroked {
-        out.set_border(r.caches.raster(&Shape::Lines(st), &m1, delta, Some(view)));
+        out.set_border(r.caches.raster(Shape::Lines(&st), &m1, delta, Some(view)));
     }
 
     out.has_any()
@@ -876,7 +977,7 @@ fn combine(parts: &[(&Arc<Bitmap>, (i32, i32))], pad: i32, grid: (i32, i32)) -> 
     Some(dst)
 }
 
-fn composite(filter: &Filter, refs: &[BitmapRef]) -> Composite {
+fn composite(filter: &Filter, refs: &[BitmapRef], blur_scratch: &mut blur::Scratch) -> Composite {
     let pad = blur::be_padding(filter.be);
     let fills: Vec<_> = refs.iter().filter_map(|r| r.fill.as_ref().map(|b| (b, r.pos))).collect();
     let borders: Vec<_> = refs.iter().filter_map(|r| r.border.as_ref().map(|b| (b, r.pos_o))).collect();
@@ -886,13 +987,13 @@ fn composite(filter: &Filter, refs: &[BitmapRef]) -> Composite {
     let mut bm = combine(&fills, pad, grid);
     let mut bm_o = combine(&borders, pad, grid);
 
-    let synth = |b: &mut Option<Bitmap>| {
+    let mut synth = |b: &mut Option<Bitmap>| {
         if let Some(b) = b {
             if r2x > 0.001 || r2y > 0.001 {
-                blur::gaussian(b, r2x, r2y);
+                blur::gaussian(b, r2x, r2y, blur_scratch);
             }
 
-            blur::be(b, filter.be);
+            blur::be(b, filter.be, blur_scratch);
         }
     };
 
@@ -962,7 +1063,7 @@ pub(crate) fn vector_clip(f: &Frame, s: &State, r: &mut Resources, cd: &ClipDraw
         [0.0, 0.0, 1.0],
     ];
 
-    let Some(Raster { bitmap: Some(clip), pos, .. }) = r.caches.raster(&Shape::Path(entry), &m, None, None) else {
+    let Some(Raster { bitmap: Some(clip), pos, .. }) = r.caches.raster(Shape::Path(&entry), &m, None, None) else {
         if !cd.inverse {
             images.clear();
         }
@@ -1012,16 +1113,13 @@ pub(crate) fn vector_clip(f: &Frame, s: &State, r: &mut Resources, cd: &ClipDraw
             }
 
             let mut nb = Bitmap::new(0, 0, w, h);
-
-            for y in 0..h as usize {
-                let src = &img.row(y + (top - ay) as usize)[(left - ax) as usize..][..w as usize];
-                nb.data[y * nb.stride..][..w as usize].copy_from_slice(src);
-            }
-
             let stride = nb.stride;
-            bitmap::mul_rows(
+            let src_start = (top - ay) as usize * img.stride() + (left - ax) as usize;
+            bitmap::mul_copy_rows(
                 &mut nb.data,
                 stride,
+                &img.mask()[src_start..],
+                img.stride(),
                 &clip.data[clip_at(left, top)..],
                 clip.stride,
                 w as usize,
@@ -1033,4 +1131,37 @@ pub(crate) fn vector_clip(f: &Frame, s: &State, r: &mut Resources, cd: &ClipDraw
 
     *images = out;
     let _ = ImageKind::Character;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_round_ties_even_matches_std() {
+        for v in [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            0.499999,
+            -0.499999,
+            0.500001,
+            -0.500001,
+            12345.5,
+            -12345.5,
+            12346.5,
+            -12346.5,
+            64_000_000.5,
+            -64_000_000.5,
+        ] {
+            assert_eq!(round_ties_even_i64(v), v.round_ties_even() as i64, "{v}");
+        }
+    }
 }

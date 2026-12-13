@@ -180,6 +180,7 @@ impl Renderer {
     /// Drops every cached outline and mask, to free memory; they're made again as they're needed.
     pub fn clear_caches(&mut self) {
         self.res.caches.clear();
+        self.res.shaper.clear();
     }
 
     fn layout_res(&self, track: &Track) -> (i32, i32) {
@@ -203,6 +204,7 @@ impl Renderer {
             self.generation = self.fonts.generation;
             self.res.fonts.clear();
             self.res.caches.clear();
+            self.res.shaper.clear();
         }
 
         let id = track as *const Track as usize;

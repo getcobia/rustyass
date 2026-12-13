@@ -160,7 +160,18 @@ fn method(r2: f64) -> Method {
     Method { level, radius, coeff }
 }
 
+/// Reusable working memory for [`gaussian`] and [`be`].
+#[derive(Default)]
+pub(crate) struct Scratch {
+    img: Image,
+    tmp: Image,
+    zero: Vec<i16>,
+    line: Vec<u16>,
+    sums: [Vec<u16>; 3],
+}
+
 /// A 16-bit image, a pixel's full value being 0x4000.
+#[derive(Default)]
 struct Image {
     w: usize,
     h: usize,
@@ -169,41 +180,54 @@ struct Image {
 }
 
 impl Image {
+    #[cfg(test)]
     fn new(w: usize, h: usize) -> Image {
         let stride = w.div_ceil(32) * 32;
         Image { w, h, stride, data: vec![0; stride * h] }
     }
 
+    fn reset(&mut self, w: usize, h: usize, zero_fill: bool) {
+        self.w = w;
+        self.h = h;
+        self.stride = w.div_ceil(32) * 32;
+        let len = self.stride * h;
+        if self.data.len() < len {
+            self.data.resize(len, 0);
+        }
+        if zero_fill {
+            self.data[..len].fill(0);
+        }
+    }
+
     fn row(&self, y: isize) -> Option<&[i16]> {
         (y >= 0 && (y as usize) < self.h).then(|| &self.data[y as usize * self.stride..][..self.stride])
     }
+}
 
-    /// The image turned on its side, eight by eight pixels at a time.
-    fn transpose(&self) -> Image {
-        let mut t = Image::new(self.h, self.w);
+#[inline(always)]
+fn transpose_kernel<const _N: usize>(src: &Image, dst: &mut Image) {
+    dst.reset(src.h, src.w, true);
 
-        for by in (0..self.h).step_by(8) {
-            for bx in (0..self.w).step_by(8) {
-                let mut v: [Simd<i16, 8>; 8] = std::array::from_fn(|i| load::<8>(self.row((by + i) as isize), bx));
+    for by in (0..src.h).step_by(8) {
+        for bx in (0..src.w).step_by(8) {
+            let mut v: [Simd<i16, 8>; 8] = std::array::from_fn(|i| load::<8>(src.row((by + i) as isize), bx));
 
-                // Interleaving rows k and k + 4 three times over transposes the block.
-                for _ in 0..3 {
-                    let mut n = v;
+            // Interleaving rows k and k + 4 three times over transposes the block.
+            for _ in 0..3 {
+                let mut n = v;
 
-                    for k in 0..4 {
-                        (n[2 * k], n[2 * k + 1]) = v[k].interleave(v[k + 4]);
-                    }
-
-                    v = n;
+                for k in 0..4 {
+                    (n[2 * k], n[2 * k + 1]) = v[k].interleave(v[k + 4]);
                 }
 
-                for (x, col) in (bx..self.w).zip(v) {
-                    col.copy_to_slice(&mut t.data[x * t.stride + by..][..8]);
-                }
+                v = n;
+            }
+
+            let dstride = dst.stride;
+            for (x, col) in (bx..src.w).zip(v) {
+                col.copy_to_slice(&mut dst.data[x * dstride + by..][..8]);
             }
         }
-
-        t
     }
 }
 
@@ -216,31 +240,31 @@ fn load<const N: usize>(row: Option<&[i16]>, x: usize) -> Simd<i16, N> {
 }
 
 #[inline(always)]
-fn shrink_kernel<const N: usize>(src: &Image) -> Image {
-    let mut dst = Image::new(src.w, (src.h + 5) >> 1);
+fn shrink_kernel<const N: usize>(src: &Image, dst: &mut Image) {
+    let dh = (src.h + 5) >> 1;
+    dst.reset(src.w, dh, false);
+    let dstride = dst.stride;
 
-    for (y, out) in dst.data.chunks_exact_mut(dst.stride).enumerate() {
-        let n = N;
+    for (y, out) in dst.data[..dstride * dh].chunks_exact_mut(dstride).enumerate() {
         let r = |k: isize| src.row(2 * y as isize + k);
         let (p1p, p1n, z0p, z0n, n1p, n1n) = (r(-4), r(-3), r(-2), r(-1), r(0), r(1));
 
-        for x in (0..src.stride).step_by(n) {
+        for x in (0..src.stride).step_by(N) {
             let l = |row| load::<N>(row, x).cast::<i32>();
             let (p1p, p1n, z0p, z0n, n1p, n1n) = (l(p1p), l(p1n), l(z0p), l(z0n), l(n1p), l(n1n));
             let mut v = (p1p + p1n + n1p + n1n) >> 1;
             v = (v + z0p + z0n) >> 1;
             v = (v + p1n + n1p) >> 1;
             v = (v + z0p + z0n + Simd::splat(2)) >> 2;
-            v.cast::<i16>().copy_to_slice(&mut out[x..x + n]);
+            v.cast::<i16>().copy_to_slice(&mut out[x..x + N]);
         }
     }
-
-    dst
 }
 
 #[inline(always)]
-fn expand_kernel<const N: usize>(src: &Image) -> Image {
-    let mut dst = Image::new(src.w, 2 * src.h + 4);
+fn expand_kernel<const N: usize>(src: &Image, dst: &mut Image) {
+    let dh = 2 * src.h + 4;
+    dst.reset(src.w, dh, false);
     let stride = dst.stride;
 
     for k in 0..src.h + 2 {
@@ -259,19 +283,19 @@ fn expand_kernel<const N: usize>(src: &Image) -> Image {
             rn.cast::<i16>().copy_to_slice(&mut odd[x..x + N]);
         }
     }
-
-    dst
 }
 
 #[inline(always)]
-fn blur_kernel<const N: usize>(src: &Image, m: &Method) -> Image {
+fn blur_kernel<const N: usize>(src: &Image, dst: &mut Image, m: &Method, zero: &[i16]) {
     let n = m.radius;
-    let mut dst = Image::new(src.w, src.h + 2 * n);
+    let dh = src.h + 2 * n;
+    dst.reset(src.w, dh, false);
+    let dstride = dst.stride;
     let coeff = m.coeff.map(|c| Simd::<i32, N>::splat(c as i32));
-    let zero = vec![0i16; src.stride];
-    let row = |y: isize| src.row(y).unwrap_or(&zero).as_chunks::<N>().0;
+    let zero_row = &zero[..src.stride];
+    let row = |y: isize| src.row(y).unwrap_or(zero_row).as_chunks::<N>().0;
 
-    for (y, out) in dst.data.chunks_exact_mut(dst.stride).enumerate() {
+    for (y, out) in dst.data[..dstride * dh].chunks_exact_mut(dstride).enumerate() {
         let y = y as isize - n as isize;
         let center = row(y);
         let taps: [_; 8] = std::array::from_fn(|i| (row(y - 1 - i as isize), row(y + 1 + i as isize)));
@@ -285,19 +309,70 @@ fn blur_kernel<const N: usize>(src: &Image, m: &Method) -> Image {
             for (p, (a, b)) in coeff.iter().zip(taps).rev() {
                 let a = (Simd::from_array(a[x]) - c).cast::<i32>();
                 let b = (Simd::from_array(b[x]) - c).cast::<i32>();
-                acc += a * p + b * p;
+                acc += (a + b) * p;
             }
 
             *out = (c + (acc >> 16).cast::<i16>()).to_array();
         }
     }
-
-    dst
 }
 
-dispatch!(fn shrink(src: &Image) -> Image = shrink_kernel::<16, 32>);
-dispatch!(fn expand(src: &Image) -> Image = expand_kernel::<16, 32>);
-dispatch!(fn blur(src: &Image, m: &Method) -> Image = blur_kernel::<16, 32>);
+#[inline(always)]
+fn to_i16_kernel<const N: usize>(src: &[u8], ss: usize, dst: &mut [i16], ds: usize, w: usize, h: usize) {
+    let one = Simd::<u16, N>::splat(1);
+    for y in 0..h {
+        let s = &src[y * ss..][..w];
+        let d = &mut dst[y * ds..][..ds];
+        let mut x = 0;
+        while x + N <= w {
+            let v = Simd::<u8, N>::from_slice(&s[x..]).cast::<u16>();
+            ((((v << 7) | (v >> 1)) + one) >> 1).cast::<i16>().copy_to_slice(&mut d[x..x + N]);
+            x += N;
+        }
+        for x in x..w {
+            let v = s[x] as u16;
+            d[x] = ((((v << 7) | (v >> 1)) + 1) >> 1) as i16;
+        }
+        d[w..].fill(0);
+    }
+}
+
+#[inline(always)]
+fn to_u8_kernel<const N: usize>(src: &[i16], ss: usize, dst: &mut [u8], ds: usize, w: usize, h: usize) {
+    let zero = Simd::<i16, N>::splat(0);
+    let max = Simd::<i16, N>::splat(0x4000);
+    let dither_even = Simd::<u16, N>::from_array(std::array::from_fn(|i| if i & 1 == 0 { 8 } else { 40 }));
+    let dither_odd = Simd::<u16, N>::from_array(std::array::from_fn(|i| if i & 1 == 0 { 56 } else { 24 }));
+
+    for y in 0..h {
+        let s = &src[y * ss..][..w];
+        let d = &mut dst[y * ds..][..w];
+        let dither = if y & 1 == 0 { dither_even } else { dither_odd };
+        let mut x = 0;
+        while x + N <= w {
+            let v = Simd::<i16, N>::from_slice(&s[x..]).simd_clamp(zero, max).cast::<u16>();
+            ((v - (v >> 8) + dither) >> 6).cast::<u8>().copy_to_slice(&mut d[x..x + N]);
+            x += N;
+        }
+        for x in x..w {
+            let dither = match (y & 1, x & 1) {
+                (0, 0) => 8,
+                (0, _) => 40,
+                (_, 0) => 56,
+                _ => 24,
+            };
+            let v = s[x].clamp(0, 0x4000) as u16;
+            d[x] = ((v - (v >> 8) + dither) >> 6) as u8;
+        }
+    }
+}
+
+dispatch!(fn transpose(src: &Image, dst: &mut Image) = transpose_kernel::<8, 16>);
+dispatch!(fn shrink(src: &Image, dst: &mut Image) = shrink_kernel::<8, 16>);
+dispatch!(fn expand(src: &Image, dst: &mut Image) = expand_kernel::<8, 16>);
+dispatch!(fn blur(src: &Image, dst: &mut Image, m: &Method, zero: &[i16]) = blur_kernel::<8, 16>);
+dispatch!(fn to_i16(src: &[u8], ss: usize, dst: &mut [i16], ds: usize, w: usize, h: usize) = to_i16_kernel::<8, 16>);
+dispatch!(fn to_u8(src: &[i16], ss: usize, dst: &mut [u8], ds: usize, w: usize, h: usize) = to_u8_kernel::<8, 16>);
 
 /// How far apart, across and down, masks can start and still blur alike: the cascade's steps,
 /// and the dither's.
@@ -307,7 +382,7 @@ pub(crate) fn grid(r2x: f64, r2y: f64) -> (i32, i32) {
 }
 
 /// Gaussian blur with variances `r2x` and `r2y`; the mask grows to hold it.
-pub(crate) fn gaussian(bm: &mut Bitmap, r2x: f64, r2y: f64) {
+pub(crate) fn gaussian(bm: &mut Bitmap, r2x: f64, r2y: f64, scratch: &mut Scratch) {
     if bm.is_empty() {
         return;
     }
@@ -315,38 +390,50 @@ pub(crate) fn gaussian(bm: &mut Bitmap, r2x: f64, r2y: f64) {
     let mx = method(r2x);
     let my = if r2y == r2x { mx.clone() } else { method(r2y) };
 
-    let mut img = Image::new(bm.w as usize, bm.h as usize);
+    let img = &mut scratch.img;
+    let tmp = &mut scratch.tmp;
+    img.reset(bm.w as usize, bm.h as usize, false);
 
-    for y in 0..img.h {
-        let src = &bm.data[y * bm.stride..][..img.w];
-
-        for (d, &s) in img.data[y * img.stride..].iter_mut().zip(src) {
-            let s = s as u16;
-            *d = ((((s << 7) | (s >> 1)) + 1) >> 1) as i16;
-        }
-    }
+    to_i16(&bm.data, bm.stride, &mut img.data, img.stride, img.w, img.h);
 
     for _ in 0..my.level {
-        img = shrink(&img);
+        shrink(img, tmp);
+        std::mem::swap(img, tmp);
     }
 
-    img = img.transpose();
+    transpose(img, tmp);
+    std::mem::swap(img, tmp);
 
     for _ in 0..mx.level {
-        img = shrink(&img);
+        shrink(img, tmp);
+        std::mem::swap(img, tmp);
     }
 
-    img = blur(&img, &mx);
+    let max_stride = img.stride.max((img.h + 2 * mx.radius).div_ceil(32) * 32);
+    if scratch.zero.len() < max_stride {
+        scratch.zero.resize(max_stride, 0);
+    }
+
+    blur(img, tmp, &mx, &scratch.zero);
+    std::mem::swap(img, tmp);
 
     for _ in 0..mx.level {
-        img = expand(&img);
+        expand(img, tmp);
+        std::mem::swap(img, tmp);
     }
 
-    img = img.transpose();
-    img = blur(&img, &my);
+    transpose(img, tmp);
+    std::mem::swap(img, tmp);
+
+    if scratch.zero.len() < img.stride {
+        scratch.zero.resize(img.stride, 0);
+    }
+    blur(img, tmp, &my, &scratch.zero);
+    std::mem::swap(img, tmp);
 
     for _ in 0..my.level {
-        img = expand(&img);
+        expand(img, tmp);
+        std::mem::swap(img, tmp);
     }
 
     let (w, h) = (img.w, img.h);
@@ -357,26 +444,11 @@ pub(crate) fn gaussian(bm: &mut Bitmap, r2x: f64, r2y: f64) {
     bm.stride = stride_for(bm.w);
     bm.data = vec![0; bm.stride * h];
 
-    for y in 0..h {
-        let src = &img.data[y * img.stride..][..w];
-        let dst = &mut bm.data[y * bm.stride..][..w];
-
-        for (x, (d, &s)) in dst.iter_mut().zip(src).enumerate() {
-            let dither = match (y & 1, x & 1) {
-                (0, 0) => 8,
-                (0, _) => 40,
-                (_, 0) => 56,
-                _ => 24,
-            };
-
-            let s = s.clamp(0, 0x4000) as u16;
-            *d = ((s - (s >> 8) + dither) >> 6) as u8;
-        }
-    }
+    to_u8(&img.data, img.stride, &mut bm.data, bm.stride, w, h);
 }
 
 /// `\be`, `passes` times, on a mask already padded for it.
-pub(crate) fn be(bm: &mut Bitmap, passes: i32) {
+pub(crate) fn be(bm: &mut Bitmap, passes: i32, scratch: &mut Scratch) {
     if passes <= 0 || bm.is_empty() {
         return;
     }
@@ -393,7 +465,7 @@ pub(crate) fn be(bm: &mut Bitmap, passes: i32) {
         }
 
         for _ in 1..passes {
-            box_blur(data, stride, w, h);
+            box_blur(data, stride, w, h, scratch);
         }
 
         for row in data.chunks_exact_mut(stride) {
@@ -403,7 +475,7 @@ pub(crate) fn be(bm: &mut Bitmap, passes: i32) {
         }
     }
 
-    box_blur(data, stride, w, h);
+    box_blur(data, stride, w, h, scratch);
 }
 
 #[inline(always)]
@@ -413,9 +485,16 @@ fn box_sums<const N: usize>(src: Option<&[u8]>, line: &mut [u16], out: &mut [u16
         return;
     };
 
-    for (l, &p) in line[1..].iter_mut().zip(src) {
-        *l = p as u16;
+    let w = src.len();
+    let mut x = 0;
+    while x + N <= w {
+        Simd::<u8, N>::from_slice(&src[x..]).cast::<u16>().copy_to_slice(&mut line[1 + x..1 + x + N]);
+        x += N;
     }
+    for x in x..w {
+        line[1 + x] = src[x] as u16;
+    }
+    line[1 + w..].fill(0);
 
     for x in (0..out.len()).step_by(N) {
         let a = Simd::<u16, N>::from_slice(&line[x..]);
@@ -426,17 +505,26 @@ fn box_sums<const N: usize>(src: Option<&[u8]>, line: &mut [u16], out: &mut [u16
 }
 
 #[inline(always)]
-fn box_kernel<const N: usize>(data: &mut [u8], stride: usize, w: usize, h: usize) {
+fn box_kernel<const N: usize>(data: &mut [u8], stride: usize, w: usize, h: usize, scratch: &mut Scratch) {
     let padded = w.div_ceil(N) * N;
-    let mut line = vec![0u16; padded + 2];
-    let mut sums = [vec![0u16; padded], vec![0u16; padded], vec![0u16; padded]];
-    let row = |data: &[u8], y: usize| (y < h).then(|| data[y * stride..][..w].to_vec());
+    if scratch.line.len() < padded + 2 {
+        scratch.line.resize(padded + 2, 0);
+    }
+    let line = &mut scratch.line[..padded + 2];
+    line[0] = 0;
 
-    box_sums::<N>(row(data, 0).as_deref(), &mut line, &mut sums[1]);
-    box_sums::<N>(row(data, 1).as_deref(), &mut line, &mut sums[2]);
+    for s in &mut scratch.sums {
+        if s.len() < padded {
+            s.resize(padded, 0);
+        }
+    }
+    scratch.sums[0][..padded].fill(0);
+
+    box_sums::<N>((0 < h).then(|| &data[..w]), line, &mut scratch.sums[1][..padded]);
+    box_sums::<N>((1 < h).then(|| &data[stride..stride + w]), line, &mut scratch.sums[2][..padded]);
 
     for y in 0..h {
-        let (above, mid, below) = (&sums[0], &sums[1], &sums[2]);
+        let (above, mid, below) = (&scratch.sums[0][..padded], &scratch.sums[1][..padded], &scratch.sums[2][..padded]);
         let out = &mut data[y * stride..][..w];
         let mut x = 0;
 
@@ -452,13 +540,13 @@ fn box_kernel<const N: usize>(data: &mut [u8], stride: usize, w: usize, h: usize
             out[x] = ((above[x] + 2 * mid[x] + below[x]) >> 4) as u8;
         }
 
-        sums.rotate_left(1);
-        let next = row(data, y + 2);
-        box_sums::<N>(next.as_deref(), &mut line, &mut sums[2]);
+        scratch.sums.rotate_left(1);
+        let next = (y + 2 < h).then(|| &data[(y + 2) * stride..][..w]);
+        box_sums::<N>(next, line, &mut scratch.sums[2][..padded]);
     }
 }
 
-dispatch!(fn box_blur(data: &mut [u8], stride: usize, w: usize, h: usize) = box_kernel::<16, 32>);
+dispatch!(fn box_blur(data: &mut [u8], stride: usize, w: usize, h: usize, scratch: &mut Scratch) = box_kernel::<8, 16>);
 
 #[cfg(test)]
 mod tests {
@@ -475,7 +563,8 @@ mod tests {
                 }
             }
 
-            let t = img.transpose();
+            let mut t = Image { w: 0, h: 0, stride: 0, data: Vec::new() };
+            transpose(&img, &mut t);
             assert_eq!((t.w, t.h), (h, w));
 
             for y in 0..w {
@@ -496,7 +585,7 @@ mod tests {
     #[test]
     fn be_spreads_a_dot() {
         let mut b = dot();
-        be(&mut b, 1);
+        be(&mut b, 1, &mut Scratch::default());
         let px = |x: usize, y: usize| b.data[y * b.stride + x];
         assert_eq!(px(4, 4), (255 * 4 / 16) as u8);
         assert_eq!(px(3, 4), (255 * 2 / 16) as u8);
@@ -508,12 +597,13 @@ mod tests {
     fn repeated_be_keeps_full_coverage() {
         let mut b = Bitmap::new(0, 0, 16, 16);
         b.data.fill(255);
-        be(&mut b, 3);
+        be(&mut b, 3, &mut Scratch::default());
         assert_eq!(b.data[8 * b.stride + 8], 255);
     }
 
     #[test]
     fn gaussian_keeps_the_mass() {
+        let mut scratch = Scratch::default();
         for r2 in [0.3, 4.0, 40.0, 400.0] {
             let mut b = Bitmap::new(0, 0, 32, 32);
 
@@ -522,7 +612,7 @@ mod tests {
             }
 
             let before: u32 = b.data.iter().map(|&v| v as u32).sum();
-            gaussian(&mut b, r2, r2);
+            gaussian(&mut b, r2, r2, &mut scratch);
             let after: u32 = b.data.iter().map(|&v| v as u32).sum();
             let ratio = after as f64 / before as f64;
             assert!((ratio - 1.0).abs() < 0.02, "r2 {r2}: {ratio}");

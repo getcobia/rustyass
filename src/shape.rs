@@ -7,6 +7,11 @@ use harfrust::{
     Buffer, Direction, Feature, FontFuncs, GlyphId, Language, Script, ShapeOptions, ShapePlan, ShaperFont, Tag,
 };
 use rustc_hash::FxHashMap;
+use skrifa::MetadataProvider;
+use skrifa::charmap::Charmap;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::metrics::GlyphMetrics;
+use skrifa::raw::{FontRef, TableProvider};
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
 use crate::font::Face;
@@ -22,11 +27,27 @@ pub(crate) struct Shaped {
     pub y_offset: i32,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
+struct ShapeKey {
+    face: u64,
+    rtl: bool,
+    script: Option<Script>,
+    language: Option<String>,
+    flags: [bool; 3],
+    pre: Option<u32>,
+    post: Option<u32>,
+    text: Vec<u32>,
+}
+
+const SHAPE_CACHE_LIMIT: usize = 4096;
+
 pub(crate) struct Shaper {
     buffer: Option<Buffer>,
     scripts: FxHashMap<u32, Option<Script>>,
     /// Making a plan each time was most of shaping.
     plans: FxHashMap<PlanKey, ShapePlan>,
+    cache: FxHashMap<ShapeKey, Vec<Shaped>>,
+    key_buf: ShapeKey,
 }
 
 /// A face, direction, script, language and features (vertical, kerning, ligatures).
@@ -35,19 +56,40 @@ type PlanKey = (u64, Direction, Option<Script>, Option<Language>, [bool; 3]);
 /// Metrics as libass hands them to HarfBuzz: advances rounded to whole pixels.
 struct Metrics<'a> {
     face: &'a Face,
+    font: FontRef<'a>,
+    charmap: Charmap<'a>,
+    glyph_metrics: GlyphMetrics<'a>,
     vertical: bool,
+}
+
+impl<'a> Metrics<'a> {
+    fn new(face: &'a Face, vertical: bool) -> Self {
+        let font = face.font();
+        let charmap = font.charmap();
+        let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+        Metrics { face, font, charmap, glyph_metrics, vertical }
+    }
 }
 
 impl FontFuncs for Metrics<'_> {
     fn nominal_glyph(&self, _: &ShaperFont, c: u32) -> Option<GlyphId> {
-        match self.face.glyph(c) {
-            0 => None,
-            g => Some(GlyphId::new(g)),
-        }
+        let g = self.charmap.map(c)?.to_u32();
+        (g != 0).then(|| GlyphId::new(g))
     }
 
     fn glyph_h_advance(&self, _: &ShaperFont, glyph: GlyphId) -> i32 {
-        (self.face.advance(glyph.to_u32(), self.vertical) * 64.0) as i32
+        let gid = skrifa::GlyphId::new(glyph.to_u32());
+        let units = if self.vertical {
+            self.font
+                .vmtx()
+                .ok()
+                .and_then(|v| v.advance(gid))
+                .map(|a| a as f64)
+                .unwrap_or(self.face.asc + self.face.desc)
+        } else {
+            self.glyph_metrics.advance_width(gid).unwrap_or(0.0) as f64
+        };
+        ((units * self.face.scale()).round() * 64.0) as i32
     }
 }
 
@@ -66,7 +108,17 @@ pub(crate) struct Run<'a> {
 
 impl Shaper {
     pub fn new() -> Shaper {
-        Shaper { buffer: Some(Buffer::new()), scripts: FxHashMap::default(), plans: FxHashMap::default() }
+        Shaper {
+            buffer: Some(Buffer::new()),
+            scripts: FxHashMap::default(),
+            plans: FxHashMap::default(),
+            cache: FxHashMap::default(),
+            key_buf: ShapeKey::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
     }
 
     /// The character's script, None when it takes its neighbours' (common or inherited).
@@ -86,21 +138,43 @@ impl Shaper {
         s
     }
 
-    pub fn shape(&mut self, face: &Face, run: &Run) -> Vec<Shaped> {
+    pub fn shape(&mut self, face: &Face, run: &Run) -> &[Shaped] {
+        let (start, end) = (run.range.start, run.range.end);
+        let pre = (run.context.0 && start > 0).then(|| run.text[start - 1]);
+        let post = (run.context.1 && end < run.text.len()).then(|| run.text[end]);
+
+        self.key_buf.face = face.uid;
+        self.key_buf.rtl = run.rtl;
+        self.key_buf.script = run.script;
+        match (&mut self.key_buf.language, run.language) {
+            (Some(buf), Some(lang)) => {
+                buf.clear();
+                buf.push_str(lang);
+            },
+            (slot, lang) => *slot = lang.map(str::to_string),
+        }
+        self.key_buf.flags = [run.vertical, run.kerning, run.ligatures];
+        self.key_buf.pre = pre;
+        self.key_buf.post = post;
+        self.key_buf.text.clear();
+        self.key_buf.text.extend_from_slice(&run.text[start..end]);
+
+        if self.cache.contains_key(&self.key_buf) {
+            return self.cache.get(&self.key_buf).unwrap().as_slice();
+        }
+
         let mut buf = self.buffer.take().unwrap_or_default();
         buf.clear();
 
-        let (start, end) = (run.range.start, run.range.end);
-
-        if run.context.0 && start > 0 {
-            buf.set_pre_context_codepoints(&run.text[start - 1..start]);
+        if let Some(c) = pre {
+            buf.set_pre_context_codepoints(&[c]);
         }
 
-        if run.context.1 && end < run.text.len() {
-            buf.set_post_context_codepoints(&run.text[end..end + 1]);
+        if let Some(c) = post {
+            buf.set_post_context_codepoints(&[c]);
         }
 
-        for (i, &c) in run.text[run.range.clone()].iter().enumerate() {
+        for (i, &c) in run.text[start..end].iter().enumerate() {
             buf.push(c, i as u32);
         }
 
@@ -122,7 +196,7 @@ impl Shaper {
 
         let upem = face.upem();
         let scale = (upem * face.scale() * 64.0).round() as i32;
-        let metrics = Metrics { face, vertical: run.vertical };
+        let metrics = Metrics::new(face, run.vertical);
         let font = ShaperFont::new(&face.shaping).with_scale(scale).with_font_funcs(Some(&metrics));
         let key = (
             face.uid,
@@ -138,6 +212,7 @@ impl Shaper {
         let mut out = Vec::new();
 
         if harfrust::shape(&font, &mut buf, ShapeOptions::new().plan(Some(plan)).features(&features)).is_ok() {
+            out.reserve(buf.glyph_infos().len());
             for (info, pos) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
                 out.push(Shaped {
                     cluster: info.cluster as usize,
@@ -152,12 +227,22 @@ impl Shaper {
 
         buf.clear();
         self.buffer = Some(buf);
-        out
+
+        if self.cache.len() >= SHAPE_CACHE_LIMIT {
+            self.cache.clear();
+        }
+
+        let k = self.key_buf.clone();
+        self.cache.entry(k).or_insert(out).as_slice()
     }
 }
 
 /// Embedding levels of a stretch of text, its paragraph being left to right unless `auto`.
 pub(crate) fn levels(text: &[u32], auto: bool) -> (Vec<u8>, u8) {
+    if !auto && text.iter().all(|&c| c < 0x0590) {
+        return (vec![0; text.len()], 0);
+    }
+
     let s: String = text.iter().map(|&c| char::from_u32(c).unwrap_or('\u{FFFD}')).collect();
     let info = BidiInfo::new(&s, if auto { None } else { Some(Level::ltr()) });
     let base = info.paragraphs.first().map(|p| p.level.number()).unwrap_or(0);
@@ -166,13 +251,22 @@ pub(crate) fn levels(text: &[u32], auto: bool) -> (Vec<u8>, u8) {
 }
 
 pub(crate) fn is_paragraph_separator(c: u32) -> bool {
-    char::from_u32(c).is_some_and(|c| bidi_class(c) == BidiClass::B)
+    c >= 0x0A && char::from_u32(c).is_some_and(|c| bidi_class(c) == BidiClass::B)
 }
 
 /// Visual order of a line, given its characters' levels: whitespace at the end goes back to the
 /// paragraph's level, then runs are reversed from the highest level down.
 pub(crate) fn reorder(text: &[u32], levels: &[u8], base: u8, out: &mut [usize]) {
     let n = text.len();
+
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = i;
+    }
+
+    if base == 0 && levels.iter().all(|&l| l == 0) {
+        return;
+    }
+
     let mut lv = levels.to_vec();
     let class = |c: u32| char::from_u32(c).map(bidi_class).unwrap_or(BidiClass::ON);
     let mut trailing = true;
@@ -190,10 +284,6 @@ pub(crate) fn reorder(text: &[u32], levels: &[u8], base: u8, out: &mut [usize]) 
             },
             _ => trailing = false,
         }
-    }
-
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = i;
     }
 
     let max = lv.iter().copied().max().unwrap_or(0);

@@ -172,7 +172,40 @@ fn fix_outline_kernel<const N: usize>(o: &mut [u8], os: usize, g: &[u8], gs: usi
     );
 }
 
+/// `dst = a * b / 255`, rounded as libass rounds, writing into `dst` without reading it.
+#[inline(always)]
+fn mul_copy_kernel<const N: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    a: &[u8],
+    as_: usize,
+    b: &[u8],
+    bs: usize,
+    w: usize,
+    h: usize,
+) {
+    let c255 = Simd::<u16, N>::splat(255);
+    for y in 0..h {
+        let d = &mut dst[y * ds..y * ds + w];
+        let sa = &a[y * as_..y * as_ + w];
+        let sb = &b[y * bs..y * bs + w];
+        let mut x = 0;
+
+        while x + N <= w {
+            let va = Simd::<u8, N>::from_slice(&sa[x..]).cast::<u16>();
+            let vb = Simd::<u8, N>::from_slice(&sb[x..]).cast::<u16>();
+            ((va * vb + c255) >> 8).cast::<u8>().copy_to_slice(&mut d[x..x + N]);
+            x += N;
+        }
+
+        for x in x..w {
+            d[x] = ((sa[x] as u16 * sb[x] as u16 + 255) >> 8) as u8;
+        }
+    }
+}
+
 /// `dst = dst * src / 255`, rounded as libass rounds.
+#[cfg(test)]
 #[inline(always)]
 fn mul_kernel<const N: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) {
     rows2::<N>(
@@ -242,6 +275,8 @@ fn shift_down_kernel<const N: usize>(data: &mut [u8], stride: usize, w: usize, h
 dispatch!(fn add_rows(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) = add_kernel::<16, 32>);
 dispatch!(fn max_rows(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) = max_kernel::<16, 32>);
 dispatch!(fn fix_outline_rows(o: &mut [u8], os: usize, g: &[u8], gs: usize, w: usize, h: usize) = fix_outline_kernel::<16, 32>);
+dispatch!(pub(crate) fn mul_copy_rows(dst: &mut [u8], ds: usize, a: &[u8], as_: usize, b: &[u8], bs: usize, w: usize, h: usize) = mul_copy_kernel::<16, 32>);
+#[cfg(test)]
 dispatch!(pub(crate) fn mul_rows(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) = mul_kernel::<16, 32>);
 dispatch!(pub(crate) fn imul_rows(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) = imul_kernel::<16, 32>);
 dispatch!(fn shift_down(data: &mut [u8], stride: usize, w: usize, h: usize, s: u32) = shift_down_kernel::<16, 32>);

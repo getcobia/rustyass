@@ -15,28 +15,36 @@ use crate::outline::{Pt, pt};
 pub(crate) fn stroke(polys: &[Vec<Pt>], bx: f64, by: f64, tolerance: f64) -> [Vec<Vec<Pt>>; 2] {
     let mut out = [Vec::new(), Vec::new()];
     let (bx, by) = (bx.max(1e-3), by.max(1e-3));
+    let (inv_bx, inv_by) = (1.0 / bx, 1.0 / by);
     let r = bx.max(by);
     let tol = tolerance.min(r * 0.5);
     let merge_cos = 1.0 - tol / r;
     // The largest angle an arc's chord can span and stay within the tolerance.
     let step = (2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos()).clamp(PI / 90.0, PI / 4.0);
+    let inv_step = 1.0 / step;
+    let min_d = tol * 0.25 / r;
+    let min_d2 = min_d * min_d;
+    let near = |a: Pt, b: Pt| {
+        let dx = (a.x - b.x) * inv_bx;
+        let dy = (a.y - b.y) * inv_by;
+        dx * dx + dy * dy < min_d2
+    };
     let offset = |n: Pt, sign: f64| pt(sign * bx * n.x, sign * by * n.y);
 
+    let mut pts: Vec<Pt> = Vec::new();
+    let mut normals: Vec<Pt> = Vec::new();
+
     for poly in polys {
-        let mut pts: Vec<Pt> = Vec::with_capacity(poly.len());
+        pts.clear();
+        pts.reserve(poly.len());
 
         for &p in poly {
-            let near = |q: Pt| ((p.x - q.x) / bx).hypot((p.y - q.y) / by) * r < tol * 0.25;
-
-            if !pts.last().is_some_and(|&q| near(q)) {
+            if !pts.last().is_some_and(|&q| near(p, q)) {
                 pts.push(p);
             }
         }
 
-        while pts.len() > 1 && {
-            let (a, b) = (pts[0], pts[pts.len() - 1]);
-            ((a.x - b.x) / bx).hypot((a.y - b.y) / by) * r < tol * 0.25
-        } {
+        while pts.len() > 1 && near(pts[0], pts[pts.len() - 1]) {
             pts.pop();
         }
 
@@ -48,26 +56,39 @@ pub(crate) fn stroke(polys: &[Vec<Pt>], bx: f64, by: f64, tolerance: f64) -> [Ve
 
         if n == 1 {
             let c = pts[0];
-            let k = (2.0 * PI / step).ceil().max(8.0) as usize;
-            out[0]
-                .push((0..k).map(|i| c + offset(rotate(pt(1.0, 0.0), 2.0 * PI * i as f64 / k as f64), 1.0)).collect());
+            let k = (2.0 * PI * inv_step).ceil().max(8.0) as usize;
+            let (ds, dc) = (2.0 * PI / k as f64).sin_cos();
+            let mut v = pt(1.0, 0.0);
+            let mut ring = Vec::with_capacity(k);
+
+            for _ in 0..k {
+                ring.push(c + offset(v, 1.0));
+                v = pt(v.x * dc - v.y * ds, v.x * ds + v.y * dc);
+            }
+
+            out[0].push(ring);
             continue;
         }
 
-        let normals: Vec<Pt> = (0..n)
-            .map(|i| {
-                let d = pts[(i + 1) % n] - pts[i];
-                let v = pt(d.y / by, -d.x / bx);
-                v * (1.0 / v.x.hypot(v.y))
-            })
-            .collect();
+        normals.clear();
+        normals.reserve(n);
+
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 };
+            let d = pts[next] - pts[i];
+            let vx = d.y * inv_by;
+            let vy = -d.x * inv_bx;
+            let inv_len = 1.0 / (vx * vx + vy * vy).sqrt();
+            normals.push(pt(vx * inv_len, vy * inv_len));
+        }
 
         for (side, sign) in [(0, 1.0), (1, -1.0)] {
             let mut line = Vec::with_capacity(n * 3);
 
             for j in 0..n {
                 let p = pts[j];
-                let (n0, n1) = (normals[(j + n - 1) % n], normals[j]);
+                let prev = if j == 0 { n - 1 } else { j - 1 };
+                let (n0, n1) = (normals[prev], normals[j]);
                 let c = n0.x * n1.x + n0.y * n1.y;
 
                 if c > merge_cos {
@@ -86,11 +107,20 @@ pub(crate) fn stroke(polys: &[Vec<Pt>], bx: f64, by: f64, tolerance: f64) -> [Ve
                 }
 
                 let angle = if s == 0.0 && c < 0.0 { if side == 0 { PI } else { -PI } } else { s.atan2(c) };
-                let k = (angle.abs() / step).ceil().max(1.0) as usize;
+                let k = (angle.abs() * inv_step).ceil().max(1.0) as usize;
+                line.push(p + offset(n0, sign));
 
-                for i in 0..=k {
-                    line.push(p + offset(rotate(n0, angle * i as f64 / k as f64), sign));
+                if k > 1 {
+                    let (ds, dc) = (angle / k as f64).sin_cos();
+                    let mut v = n0;
+
+                    for _ in 1..k {
+                        v = pt(v.x * dc - v.y * ds, v.x * ds + v.y * dc);
+                        line.push(p + offset(v, sign));
+                    }
                 }
+
+                line.push(p + offset(n1, sign));
             }
 
             out[side].push(line);
@@ -100,11 +130,6 @@ pub(crate) fn stroke(polys: &[Vec<Pt>], bx: f64, by: f64, tolerance: f64) -> [Ve
     out
 }
 
-fn rotate(v: Pt, a: f64) -> Pt {
-    let (s, c) = a.sin_cos();
-    pt(v.x * c - v.y * s, v.x * s + v.y * c)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +137,7 @@ mod tests {
 
     fn coverage(polys: &[Vec<Pt>], bx: f64, by: f64) -> crate::bitmap::Bitmap {
         let sides = stroke(polys, bx, by, 0.05);
-        raster::fill_groups(&[&sides[0], &sides[1]], None).unwrap()
+        raster::fill_groups(&[&sides[0], &sides[1]], None, &mut raster::Scratch::default()).unwrap()
     }
 
     #[test]

@@ -170,7 +170,7 @@ impl State {
 
         s.transition_effects(f, event);
         s.explicit = s.evt_type != 0 || has_hard_overrides(&event.text);
-        s.reset(f, fonts, None, event);
+        s.apply_style(f, fonts);
         s.alignment = s.style.alignment;
         s
     }
@@ -183,15 +183,15 @@ impl State {
         self.border_scale = if f.track.scaled_border_and_shadow { self.screen_scale } else { self.blur_scale };
     }
 
-    /// Back to a style, as `\r` does: the event's own, or another.
-    pub fn reset(&mut self, f: &Frame, fonts: &mut FontCache, style: Option<&Style>, event: &Event) {
-        let style = style.cloned().unwrap_or_else(|| f.track.styles[event.style].clone());
+    fn apply_style(&mut self, f: &Frame, fonts: &mut FontCache) {
         self.init_font_scale(f);
+        let style = &self.style;
         self.c = style.colors;
         self.flags =
             if style.underline { DECO_UNDERLINE } else { 0 } | if style.strike_out { DECO_STRIKETHROUGH } else { 0 };
         self.font_size = style.font_size;
-        self.family = style.font_name.clone();
+        self.family.clear();
+        self.family.push_str(&style.font_name);
         self.bold = style.bold;
         self.italic = style.italic;
         self.border_style = style.border_style;
@@ -210,8 +210,13 @@ impl State {
         self.fax = 0.0;
         self.fay = 0.0;
         self.font_encoding = style.encoding;
-        self.style = style;
         self.update_font(f, fonts);
+    }
+
+    /// Back to a style, as `\r` does: the event's own, or another.
+    pub fn reset(&mut self, f: &Frame, fonts: &mut FontCache, style: Option<&Style>, event: &Event) {
+        self.style = style.cloned().unwrap_or_else(|| f.track.styles[event.style].clone());
+        self.apply_style(f, fonts);
     }
 
     pub fn update_font(&mut self, f: &Frame, fonts: &mut FontCache) {
